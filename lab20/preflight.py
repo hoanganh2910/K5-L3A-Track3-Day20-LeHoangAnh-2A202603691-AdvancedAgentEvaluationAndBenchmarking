@@ -168,8 +168,60 @@ def verify_pilot(out_dir: str | Path, expected_tasks: int = 3) -> list[str]:
         (report the offending task_id/trial/attempt);
       * no record ended with an environment problem: status 'error' or termination_reason 'infra_error'.
     """
-    # TODO(Pre-flight 3 – pilot check): implement the pilot checks listed in the docstring
-    raise NotImplementedError("TODO(Pre-flight 3 – pilot check)")
+    results_path = Path(out_dir) / "results.jsonl"
+    if not results_path.is_file():
+        return [f"missing {results_path.name}"]
+    try:
+        records = read_jsonl(results_path)
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        return [f"invalid results.jsonl: {exc}"]
+
+    problems = []
+    task_ids = set()
+    fresh_hash = fresh_db_hash()
+
+    def is_int(value):
+        return isinstance(value, int) and not isinstance(value, bool)
+
+    for index, record in enumerate(records, start=1):
+        prefix = f"record {index}"
+        if not isinstance(record, dict):
+            problems.append(f"{prefix} is not a JSON object")
+            continue
+        task_id = record.get("task_id")
+        if isinstance(task_id, str):
+            task_ids.add(task_id)
+        for field, expected_type in PILOT_REQUIRED.items():
+            value = record.get(field)
+            valid = isinstance(value, expected_type)
+            if field in {"trial", "attempt"}:
+                valid = is_int(value)
+            elif field in {"wall_clock_sec"}:
+                valid = isinstance(value, (int, float)) and not isinstance(value, bool)
+            if not valid:
+                problems.append(f"{prefix} has invalid or missing {field}")
+        if not isinstance(record.get("status"), str) or record.get("status") not in {"pass", "fail", "error"}:
+            problems.append(f"{prefix} has invalid status {record.get('status')!r}")
+
+        for section, keys in (("agent_tokens", ("input", "cached_input", "output")),
+                              ("sim_tokens", ("input", "output"))):
+            tokens = record.get(section)
+            if isinstance(tokens, dict):
+                for key in keys:
+                    if not is_int(tokens.get(key)):
+                        problems.append(f"{prefix} has invalid {section}.{key}")
+
+        if record.get("initial_db_hash") != fresh_hash:
+            problems.append(
+                f"{prefix} task_id={task_id!r} trial={record.get('trial')!r} "
+                f"attempt={record.get('attempt')!r} started from a dirty database"
+            )
+        if record.get("status") == "error" or record.get("termination_reason") == "infra_error":
+            problems.append(f"{prefix} task_id={task_id!r} ended with an environment problem")
+
+    if len(task_ids) != expected_tasks:
+        problems.append(f"expected {expected_tasks} distinct task ids, found {len(task_ids)}")
+    return problems
 
 
 def should_fallback(health_events: list[dict], spent_usd: float, budget_usd: float,
@@ -184,5 +236,25 @@ def should_fallback(health_events: list[dict], spent_usd: float, budget_usd: flo
     Return (decision, reason) where reason is a short English sentence that mentions the longest streak in
     minutes (1 decimal) or the budget figures.
     """
-    # TODO(Pre-flight 4 – fallback rule): decide whether to switch to BFCL multi-turn
-    raise NotImplementedError("TODO(Pre-flight 4 – fallback rule)")
+    ordered = sorted(
+        ((datetime.fromisoformat(event["ts"].replace("Z", "+00:00")), event)
+         for event in health_events),
+        key=lambda item: item[0],
+    )
+    longest = 0.0
+    streak_start = None
+    streak_end = None
+    for timestamp, event in ordered:
+        if not event["ok"]:
+            if streak_start is None:
+                streak_start = timestamp
+            streak_end = timestamp
+            longest = max(longest, (streak_end - streak_start).total_seconds() / 60)
+        else:
+            streak_start = None
+            streak_end = None
+
+    if spent_usd > budget_usd:
+        return True, f"Spend ${spent_usd:.2f} exceeded the ${budget_usd:.2f} budget."
+    decision = longest > window_min
+    return decision, f"Longest continuous simulator failure streak was {longest:.1f} min."
